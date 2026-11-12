@@ -1,0 +1,9 @@
+workflows:
+  deploy:
+    after:
+      - type: webphp
+        description: Run drush deploy
+        script: private/scripts/drush_deploy.php
+      - type: webphp
+        description: Request smoke tests
+        script: private/scripts/github_dispatch.php

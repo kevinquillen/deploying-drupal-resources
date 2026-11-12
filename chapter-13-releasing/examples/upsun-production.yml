@@ -1,0 +1,8 @@
+      # Upsun only. Stages the release on production.
+      - name: Stage the release on Upsun's production
+        if: github.ref_name == 'main'
+        env:
+          HOST_GIT_REMOTE: ${{ vars.HOST_GIT_REMOTE }}
+        run: >-
+          git push "$HOST_GIT_REMOTE"
+          "$VERSION^{commit}:refs/heads/main"

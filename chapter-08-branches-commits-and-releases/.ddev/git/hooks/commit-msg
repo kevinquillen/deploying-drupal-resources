@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# Checks that a commit message follows Conventional Commits.
+# Git runs this as the commit-msg hook and passes the path
+# to the message file.
+set -uo pipefail
+
+types='build|chore|ci|docs|feat|fix|perf|refactor|revert'
+types="$types|style|test"
+pattern="^($types)(\([^()]+\))?!?: [^ ]"
+
+message=$(grep -v '^#' "$1")
+subject=$(printf '%s\n' "$message" | sed -n 1p)
+second=$(printf '%s\n' "$message" | sed -n 2p)
+
+# Messages git writes for us are fine as they are.
+git_own='^(Merge |Revert "|(fixup|squash|amend)! )'
+if printf '%s\n' "$subject" | grep -Eq "$git_own"; then
+  exit 0
+fi
+
+if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+  echo "Not a Conventional Commit:"
+  echo "  $subject"
+  echo
+  echo "Expected <type>: <description>, for example:"
+  echo "  feat: add an events listing page"
+  echo "  fix!: remove the legacy events endpoint"
+  echo
+  echo "Types:"
+  printf '%s\n' "${types//|/, }" \
+    | fold -s -w 48 | sed 's/ $//; s/^/  /'
+  echo
+  echo "See https://www.conventionalcommits.org/en/v1.0.0/"
+  exit 1
+fi
+
+if [ -n "$second" ]; then
+  echo "Add a blank line between the subject and body."
+  exit 1
+fi
+
+exit 0

@@ -1,0 +1,20 @@
+build_step: true
+
+frontend_build:
+  enabled: true
+  paths:
+    - path: web/themes/custom/my_theme
+      node_version: 24
+      build_command: build
+
+workflows:
+  sync_code:
+    after:
+      - type: webphp
+        description: Run drush deploy
+        script: private/scripts/drush_deploy.php
+  deploy:
+    after:
+      - type: webphp
+        description: Run drush deploy
+        script: private/scripts/drush_deploy.php

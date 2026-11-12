@@ -1,0 +1,35 @@
+name: Renew SSL certificates
+
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: A GitHub Environment, or all
+        type: string
+        default: all
+      force:
+        description: Renew even if nothing is near expiry
+        type: boolean
+        default: false
+      dry_run:
+        description: Test against Let's Encrypt staging
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  renew:
+    uses: ./.github/workflows/acquia-ssl-renew.yml
+    with:
+      environments: >-
+        ${{ (inputs.environment || 'all') != 'all'
+        && format('["{0}"]', inputs.environment)
+        || vars.SSL_ENVIRONMENTS
+        || '["Dev", "Stage", "Production"]' }}
+      force: ${{ inputs.force || false }}
+      dry_run: ${{ inputs.dry_run || false }}
+    secrets: inherit

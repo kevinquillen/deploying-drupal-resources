@@ -1,0 +1,29 @@
+# Add to the workflow env:
+  PHP_CLI_SERVER_WORKERS: 4
+  MINK_DRIVER_ARGS_WEBDRIVER: >-
+    ["chrome", {"browserName": "chrome",
+    "goog:chromeOptions": {"w3c": true, "args": [
+    "--headless=new", "--no-sandbox",
+    "--disable-dev-shm-usage"]}},
+    "http://127.0.0.1:4444"]
+  DTT_MINK_DRIVER_ARGS: >-
+    ["chrome", {"browserName": "chrome",
+    "goog:chromeOptions": {"w3c": true, "args": [
+    "--headless=new", "--no-sandbox",
+    "--disable-dev-shm-usage"]}},
+    "http://127.0.0.1:4444"]
+
+# Add before Start the web server:
+      - name: Start ChromeDriver
+        run: |
+          "$CHROMEWEBDRIVER/chromedriver" --port=4444 \
+            > chromedriver.log 2>&1 &
+          curl -sf -o /dev/null --retry 10 \
+            --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:4444/status
+
+# Replace Run PHPUnit:
+      - name: Run PHPUnit
+        run: >-
+          ./vendor/bin/phpunit
+          --testsuite unit,kernel,functional,functional-javascript

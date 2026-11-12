@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+#
+# Checks out a branch or tag from this bare repository into
+# the site's directory, builds it, and runs drush deploy.
+
+set -euo pipefail
+
+repo=/var/www/repo/site.git
+site=/var/www/site
+theme="$site/web/themes/custom/my_theme"
+ref="${1:?Usage: deploy <branch or tag>}"
+
+drush() {
+  "$site/vendor/bin/drush" --root="$site/web" "$@"
+}
+
+# One deployment at a time. A second one waits here.
+exec 9>"$repo/deploy.lock"
+flock 9
+
+echo "Deploying $ref to $site."
+drush maint:set 1
+
+git --git-dir="$repo" --work-tree="$site" \
+  checkout --force --quiet "$ref"
+
+echo "Building $ref."
+composer install -d "$site" -n --no-dev --prefer-dist \
+  --optimize-autoloader
+
+cd "$theme"
+npm ci
+npm run build
+rm -rf node_modules
+
+if ! drush deploy -y; then
+  echo "drush deploy failed for $ref." >&2
+  drush maint:set 0
+  exit 1
+fi
+
+drush maint:set 0
+echo "Deployed $ref."

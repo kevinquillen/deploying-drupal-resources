@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Installs the certificate the renewal workflow uploaded,
+# and reloads nginx to pick it up. Keeps the previous files,
+# and puts them back if anything after that fails.
+set -euo pipefail
+
+src=/home/deploy/certs
+dest=/etc/ssl/mysite
+files=(fullchain.pem privkey.pem)
+
+for file in "${files[@]}"; do
+  if [ ! -f "$src/$file" ] || [ -L "$src/$file" ]; then
+    echo "$src/$file isn't a regular file." >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$dest"
+
+for file in "${files[@]}"; do
+  if [ -f "$dest/$file" ]; then
+    cp -p "$dest/$file" "$dest/$file.previous"
+  fi
+done
+
+restore() {
+  for file in "${files[@]}"; do
+    if [ -f "$dest/$file.previous" ]; then
+      cp -p "$dest/$file.previous" "$dest/$file"
+    fi
+  done
+
+  echo "Install failed. Put the previous files back." >&2
+}
+
+trap restore ERR
+
+install -m 644 "$src/fullchain.pem" "$dest/fullchain.pem"
+install -m 600 "$src/privkey.pem" "$dest/privkey.pem"
+nginx -t
+systemctl reload nginx
+
+trap - ERR
+rm -f "$src/fullchain.pem" "$src/privkey.pem"

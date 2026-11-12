@@ -1,0 +1,40 @@
+# Add to the workflow env:
+  ACLI_VERSION: 4.3.2
+  ACLI_SHA256: >-
+    2cab26c525dadbff0f435b3cd053f1e142ef849cb05adcbd9c4a4a990632e840
+
+# Replace Install Drupal:
+      - name: Install Acquia CLI
+        run: |
+          releases=github.com/acquia/cli/releases/download
+          curl -fsSL -o acli.phar \
+            "https://$releases/$ACLI_VERSION/acli.phar"
+          sha256sum --check <<<"$ACLI_SHA256  acli.phar"
+          chmod +x acli.phar
+          sudo mv acli.phar /usr/local/bin/acli
+
+      - name: Pull the production database
+        env:
+          ACLI_KEY: ${{ secrets.ACLI_KEY }}
+          ACLI_SECRET: ${{ secrets.ACLI_SECRET }}
+          ACLI_DB_HOST: ${{ env.DB_HOST }}
+          ACLI_DB_NAME: ${{ env.DB_NAME }}
+          ACLI_DB_USER: ${{ env.DB_USER }}
+          ACLI_DB_PASSWORD: ${{ env.DB_PASSWORD }}
+        run: acli pull:database myapp.prod default -n
+
+      - name: Sanitize, then apply this branch's changes
+        run: |
+          ./vendor/bin/drush sql:sanitize -y
+          ./vendor/bin/drush deploy -y
+
+# Add to the workflow env:
+  DTT_BASE_URL: http://localhost:8000
+  DTT_HTML_OUTPUT_DIRECTORY: sites/simpletest/browser_output
+  DTT_SCREENSHOT_REPORT_DIRECTORY: sites/simpletest/browser_output
+
+# Replace Run PHPUnit:
+      - name: Run PHPUnit
+        run: >-
+          ./vendor/bin/phpunit
+          --testsuite unit,kernel,functional,existing-site

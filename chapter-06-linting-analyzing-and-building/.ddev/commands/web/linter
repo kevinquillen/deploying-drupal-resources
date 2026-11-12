@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+
+## Description: Lint custom code with PHPCS and PHPStan.
+## Usage: linter [mode] [--fix] [--no-phpstan]
+## Example: "ddev linter"             # changed files
+##          "ddev linter origin/main" # changed vs a ref
+##          "ddev linter --staged"    # staged files
+##          "ddev linter --full"      # all custom code
+##          "ddev linter --fix"       # fix, then lint
+##          "ddev linter --no-phpstan" # PHPCS only
+
+# Runs several tools and reports on all of them, so it
+# handles failures itself instead of using set -e.
+set -uo pipefail
+
+# CI can run this without DDEV, so fall back to defaults.
+ROOT_FALLBACK=$(git rev-parse --show-toplevel 2>/dev/null)
+: "${DDEV_COMPOSER_ROOT:=$ROOT_FALLBACK}"
+: "${DDEV_DOCROOT:=web}"
+
+cd "$DDEV_COMPOSER_ROOT" || exit 1
+
+# Standards and exclusions live in phpcs.xml.dist. These
+# patterns only pick which changed files to check.
+LINT_EXT='php|module|inc|install|profile|theme|txt|md|yml'
+LINT_EXT_RE="\.($LINT_EXT)\$"
+PHPSTAN_EXT_RE='\.(php|module|inc|install|profile|theme)$'
+
+PHPCS=vendor/bin/phpcs
+PHPCBF=vendor/bin/phpcbf
+PHPSTAN=vendor/bin/phpstan
+
+MODE="diff"
+RUN_PHPSTAN=1
+FIX=0
+BASE=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --full) MODE="full" ;;
+    --staged) MODE="staged" ;;
+    --diff) MODE="diff" ;;
+    --fix) FIX=1 ;;
+    --no-phpstan) RUN_PHPSTAN=0 ;;
+    --*) echo "Unknown flag: $1" >&2; exit 64 ;;
+    *) BASE="$1" ;;
+  esac
+  shift
+done
+
+if [ -n "$BASE" ] && [ "$MODE" != "diff" ]; then
+  echo "A base ref only works in the default mode." >&2
+  exit 64
+fi
+
+# A ref git can't find, or one with no history in common,
+# would otherwise look like a branch with nothing to lint.
+if [ -n "$BASE" ]; then
+  if ! git rev-parse --verify --quiet "$BASE^{commit}" \
+    >/dev/null; then
+    echo "Can't find $BASE. Fetch it or check the name." >&2
+    exit 1
+  fi
+
+  if ! git merge-base "$BASE" HEAD >/dev/null; then
+    echo "No history in common with $BASE." >&2
+    exit 1
+  fi
+fi
+
+# Lists changed files in custom modules and themes.
+changed_files() {
+  local changed
+
+  if [ "$MODE" = "staged" ]; then
+    changed=$(git diff --cached --name-only \
+      --diff-filter=ACMR)
+  elif [ -n "$BASE" ]; then
+    changed=$(git diff --name-only --diff-filter=ACMR \
+      "$BASE"...HEAD)
+  else
+    changed=$(printf '%s\n%s' \
+      "$(git diff --name-only --diff-filter=ACMR HEAD)" \
+      "$(git ls-files --others --exclude-standard)")
+  fi
+
+  printf '%s\n' "$changed" \
+    | grep -E "^${DDEV_DOCROOT}/(modules|themes)/custom/" \
+    | grep -E "$LINT_EXT_RE" \
+    | grep -vE '/(node_modules|docs)/' \
+    | sort -u
+}
+
+# Runs a command with one target per line as arguments.
+# Paths with spaces stay whole, and nothing runs when
+# there are no targets.
+run_on() {
+  local targets="$1"
+  shift
+
+  if [ -z "$targets" ]; then
+    return 0
+  fi
+
+  printf '%s\n' "$targets" | xargs -d '\n' "$@"
+}
+
+if [ "$MODE" = "full" ]; then
+  TARGETS=$(for dir in "$DDEV_DOCROOT/modules/custom" \
+    "$DDEV_DOCROOT/themes/custom"; do
+    [ -d "$dir" ] && echo "$dir"
+  done)
+else
+  TARGETS=$(changed_files)
+fi
+
+if [ -z "$TARGETS" ]; then
+  echo "No custom module or theme files to lint."
+  exit 0
+fi
+
+if [ "$MODE" != "full" ]; then
+  echo "Changed files:"
+  printf '%s\n' "$TARGETS" | sed 's/^/  /'
+  echo
+fi
+
+if [ "$FIX" = "1" ]; then
+  echo "Auto-fixing with PHPCBF..."
+  run_on "$TARGETS" "$PHPCBF" || true
+  echo
+fi
+
+echo "Running PHPCS..."
+run_on "$TARGETS" "$PHPCS"
+PHPCS_RC=$?
+
+# Never prompt: a hook or CI job would hang waiting.
+if [ "$PHPCS_RC" != "0" ] && [ "$FIX" = "0" ]; then
+  echo "Tip: 'ddev linter --fix' fixes what it can." >&2
+fi
+
+PHPSTAN_RC=0
+
+if [ "$RUN_PHPSTAN" = "1" ]; then
+  if [ "$MODE" = "full" ]; then
+    PHPSTAN_TARGETS="$TARGETS"
+  else
+    PHPSTAN_TARGETS=$(printf '%s\n' "$TARGETS" \
+      | grep -E "$PHPSTAN_EXT_RE" || true)
+  fi
+
+  echo
+  echo "Running PHPStan..."
+
+  if [ -z "$PHPSTAN_TARGETS" ]; then
+    echo "No PHP files to analyse."
+  else
+    run_on "$PHPSTAN_TARGETS" "$PHPSTAN" analyse
+    PHPSTAN_RC=$?
+  fi
+fi
+
+if [ "$PHPCS_RC" != "0" ] || [ "$PHPSTAN_RC" != "0" ]; then
+  echo
+  echo "Lint failed." >&2
+  exit 1
+fi
+
+echo
+echo "Lint clean."

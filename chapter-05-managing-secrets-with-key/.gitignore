@@ -1,0 +1,45 @@
+# Built by Composer
+/vendor/
+/web/core/
+/web/modules/contrib/
+/web/themes/contrib/
+/web/profiles/contrib/
+/web/libraries/
+/drush/Commands/contrib/
+
+# Settings and secrets
+/web/sites/*/settings.php
+/web/sites/*/settings.local.php
+!/web/sites/default/settings.php
+
+# Uploaded files and local data
+/web/sites/*/files/
+/web/sites/simpletest
+*.sql
+*.sql.gz
+*.sqlite*
+
+# Front end builds
+node_modules
+/web/themes/custom/**/dist/
+
+# Managed by the RobotsTxt module
+/web/robots.txt
+
+# Logs and caches
+*.log
+.phpunit.result.cache
+.phpunit.cache
+/drush/cache
+
+# Editors and operating systems
+/.idea/
+/.vscode/*
+!/.vscode/extensions.json
+.DS_Store
+
+# Secrets on your own machine
+/keys/
+
+# Acquia secrets, mirrored locally
+/acquia-files/

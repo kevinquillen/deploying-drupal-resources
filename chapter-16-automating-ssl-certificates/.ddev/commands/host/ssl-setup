@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+
+## Description: Interactive setup for automated Let's Encrypt SSL renewal: Acquia domains, GitHub Environments, variables and secrets.
+## Usage: ssl-setup
+## Example: "ddev ssl-setup"
+
+# Walks through everything the "Renew SSL certificates" workflow needs:
+#
+#   1. Picks the Acquia application and its environments using Acquia CLI in
+#      the web container.
+#   2. For each environment, chooses the domains to secure, adds any that are
+#      missing to Acquia, checks their DNS, and stores ACQUIA_ENVIRONMENT_ID,
+#      ACQUIA_FILES_PATH and SSL_DOMAINS on the matching GitHub Environment.
+#   3. Adds each environment's SSH host key to HOST_KNOWN_HOSTS.
+#   4. Stores the repository-level variables and secrets.
+#
+# Every write is confirmed first and existing values are shown as defaults, so
+# it is safe to run again to change or repair one environment.
+
+set -euo pipefail
+
+WEB_CONTAINER="ddev-${DDEV_SITENAME}-web"
+DEFAULT_ENVIRONMENTS='["Dev","Stage","Production"]'
+
+bold() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '  \033[33mWarning:\033[0m %s\n' "$*"; }
+fail() { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Prompts with a default and prints the answer.
+ask() {
+  local prompt=$1 default=${2:-} answer
+
+  if [ -n "$default" ]; then
+    read -r -p "  $prompt [$default]: " answer
+  else
+    read -r -p "  $prompt: " answer
+  fi
+
+  printf '%s' "${answer:-$default}"
+}
+
+# Asks a yes/no question. The second argument is the default, y or n.
+confirm() {
+  local prompt=$1 default=${2:-n} answer hint="[y/N]"
+
+  if [ "$default" = "y" ]; then
+    hint="[Y/n]"
+  fi
+
+  read -r -p "  $prompt $hint: " answer
+  answer=${answer:-$default}
+
+  [[ $answer =~ ^[Yy] ]]
+}
+
+# Runs an Acquia CLI API command in the web container and prints JSON. The API
+# token is passed by variable name, so it never appears in a command line.
+acli_json() {
+  ACLI_KEY=$ACLI_KEY ACLI_SECRET=$ACLI_SECRET \
+    docker exec -i -e ACLI_KEY -e ACLI_SECRET "$WEB_CONTAINER" acli --no-interaction "$@" \
+    | jq 'if type == "object" and has("_embedded") then ._embedded.items else . end'
+}
+
+# Prints a repository or environment variable's current value, or nothing.
+current_variable() {
+  local name=$1 environment=${2:-}
+
+  if [ -n "$environment" ]; then
+    gh variable get "$name" --repo "$REPO" --env "$environment" 2>/dev/null || true
+  else
+    gh variable get "$name" --repo "$REPO" 2>/dev/null || true
+  fi
+}
+
+# Splits a domain list on commas, spaces or newlines into lowercase unique lines.
+normalize_domains() {
+  tr ',[:space:]' '\n' <<<"$1" | tr '[:upper:]' '[:lower:]' | awk 'NF && !seen[$0]++'
+}
+
+bold "Checking prerequisites"
+
+for tool in gh jq docker; do
+  command -v "$tool" >/dev/null || fail "$tool is not installed."
+done
+
+gh auth status >/dev/null 2>&1 || fail "The GitHub CLI is not logged in. Run 'gh auth login' first."
+docker inspect -f '{{.State.Running}}' "$WEB_CONTAINER" 2>/dev/null | grep -q true || fail "The DDEV web container is not running. Run 'ddev start' first."
+
+DIG_AVAILABLE=false
+if command -v dig >/dev/null; then
+  DIG_AVAILABLE=true
+else
+  warn "dig is not installed, so DNS will not be checked."
+fi
+
+cd "$DDEV_APPROOT"
+REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
+REPO=$(ask "GitHub repository" "$REPO")
+[ -n "$REPO" ] || fail "A GitHub repository is required."
+gh repo view "$REPO" >/dev/null 2>&1 || fail "Cannot access $REPO with the GitHub CLI."
+info "Using $REPO."
+
+bold "Acquia API token"
+info "Create one under Acquia Cloud > Account settings > API tokens."
+info "Use a service account that can manage SSL on every environment."
+
+ACLI_KEY=${ACQUIA_API_KEY:-}
+ACLI_SECRET=${ACQUIA_API_SECRET:-}
+
+if [ -z "$ACLI_KEY" ]; then
+  read -r -p "  API key: " ACLI_KEY
+fi
+
+if [ -z "$ACLI_SECRET" ]; then
+  read -r -s -p "  API secret: " ACLI_SECRET
+  echo
+fi
+
+APPLICATIONS=$(acli_json api:applications:list) || fail "Acquia rejected the API token. Check the key and secret."
+APP_COUNT=$(jq length <<<"$APPLICATIONS")
+[ "$APP_COUNT" -gt 0 ] || fail "The API token has no access to any Acquia applications."
+info "Token accepted. $APP_COUNT application(s) available."
+
+bold "Acquia application"
+jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)  \(.value.uuid)"' <<<"$APPLICATIONS"
+
+choice=1
+if [ "$APP_COUNT" -gt 1 ]; then
+  choice=$(ask "Choose an application" 1)
+fi
+
+APP_UUID=$(jq -r --argjson i "$choice" '.[$i - 1].uuid // empty' <<<"$APPLICATIONS")
+[ -n "$APP_UUID" ] || fail "No application number $choice."
+APP_NAME=$(jq -r --argjson i "$choice" '.[$i - 1].name' <<<"$APPLICATIONS")
+info "Using $APP_NAME."
+
+ENVIRONMENTS=$(acli_json api:applications:environment-list "$APP_UUID")
+ENV_COUNT=$(jq length <<<"$ENVIRONMENTS")
+[ "$ENV_COUNT" -gt 0 ] || fail "$APP_NAME has no environments."
+CONFIGURED=()
+SSH_HOSTS=()
+
+bold "Acquia environments"
+info "Environments using only Acquia's own *.acquia-sites.com domains are already"
+info "covered by Acquia's certificate and do not need renewal."
+jq -r 'to_entries[] | "  \(.key + 1)) \(.value.name)  \([(.value.domains // [])[] | ascii_downcase | select(test("acquia-sites\\.com$") | not)] | if length > 0 then join(", ") else "(Acquia domains only)" end)"' <<<"$ENVIRONMENTS"
+
+selection_default=$(jq -r '[to_entries[] | select(any((.value.domains // [])[]; ascii_downcase | test("acquia-sites\\.com$") | not)) | .key + 1] | join(" ")' <<<"$ENVIRONMENTS")
+selection=$(ask "Environments to configure (numbers separated by spaces, or 'all')" "${selection_default:-all}")
+
+if [ "$selection" = "all" ]; then
+  selection=$(seq -s ' ' 1 "$ENV_COUNT")
+fi
+
+SELECTED='[]'
+for number in $(tr ',' ' ' <<<"$selection"); do
+  [[ $number =~ ^[0-9]+$ ]] && [ "$number" -ge 1 ] && [ "$number" -le "$ENV_COUNT" ] || fail "'$number' is not an environment number."
+  SELECTED=$(jq -c --argjson all "$ENVIRONMENTS" --argjson i "$number" '. + [$all[$i - 1]] | unique_by(.id)' <<<"$SELECTED")
+done
+
+[ "$(jq length <<<"$SELECTED")" -gt 0 ] || fail "No environments selected."
+
+# The list is read on file descriptor 3 so the prompts inside the loop still
+# read from the terminal.
+while IFS= read -r -u 3 environment; do
+  env_id=$(jq -r '.id' <<<"$environment")
+  env_name=$(jq -r '.name' <<<"$environment")
+  ssh_url=$(jq -r '.ssh_url // empty' <<<"$environment")
+  ips=$(jq -r '(.ips // []) | join(" ")' <<<"$environment")
+  attached=$(jq -r '(.domains // [])[] | ascii_downcase | select(test("acquia-sites\\.com$") | not)' <<<"$environment")
+
+  case $env_name in
+    dev) github_default=Dev ;;
+    test | stage) github_default=Stage ;;
+    prod) github_default=Production ;;
+    *) github_default=$env_name ;;
+  esac
+
+  bold "Acquia environment: $env_name ($env_id)"
+  info "Custom domains attached: $(tr '\n' ' ' <<<"${attached:-none}")"
+
+  github_environment=$(ask "GitHub Environment to configure, or 'skip'" "$github_default")
+
+  if [ "$github_environment" = "skip" ]; then
+    info "Skipped."
+    continue
+  fi
+
+  existing_domains=$(current_variable SSL_DOMAINS "$github_environment")
+  domains_default=$(normalize_domains "${existing_domains:-$attached}" | tr '\n' ' ' | sed 's/ $//')
+  domains=$(normalize_domains "$(ask "Domains to secure, separated by spaces" "$domains_default")")
+
+  if [ -z "$domains" ]; then
+    warn "No domains given, skipping $env_name."
+    continue
+  fi
+
+  if grep -q '\*' <<<"$domains"; then
+    warn "Wildcard domains need DNS validation, which the workflow does not support. Skipping $env_name."
+    continue
+  fi
+
+  while IFS= read -r -u 4 domain; do
+    if ! grep -qxF "$domain" <<<"$attached"; then
+      if confirm "$domain is not attached to $env_name in Acquia. Add it now?" y; then
+        acli_json api:environments:domain-create "$env_id" "$domain" --task-wait >/dev/null
+        info "Added $domain."
+      else
+        warn "$domain must be attached in Acquia before renewal can work."
+      fi
+    fi
+
+    if [ "$DIG_AVAILABLE" = "true" ]; then
+      resolved=$(dig +short "$domain" A | grep -E '^[0-9.]+$' | tr '\n' ' ' | sed 's/ $//')
+
+      if [ -z "$resolved" ]; then
+        warn "$domain does not resolve yet. Point it at ${ips:-the Acquia load balancer}."
+      elif [ -n "$ips" ] && ! grep -qwF -f <(tr ' ' '\n' <<<"$ips") <<<"$resolved"; then
+        warn "$domain resolves to $resolved, not Acquia ($ips). If it is behind a CDN proxy, switch it to DNS only."
+      else
+        info "$domain resolves to $resolved."
+      fi
+    fi
+  done 4<<<"$domains"
+
+  files_default=$(current_variable ACQUIA_FILES_PATH "$github_environment")
+  if [ -z "$files_default" ] && [ -n "$ssh_url" ]; then
+    files_default="/mnt/gfs/${ssh_url%%@*}/sites/default/files"
+  fi
+  files_path=$(ask "Public files path on the server" "$files_default")
+
+  info ""
+  info "GitHub Environment '$github_environment' will get:"
+  info "  ACQUIA_ENVIRONMENT_ID = $env_id"
+  info "  ACQUIA_FILES_PATH     = $files_path"
+  info "  SSL_DOMAINS           = $(tr '\n' ' ' <<<"$domains")"
+
+  if confirm "Save these to GitHub?" y; then
+    gh api -X PUT "repos/$REPO/environments/$github_environment" --silent
+    gh variable set ACQUIA_ENVIRONMENT_ID --repo "$REPO" --env "$github_environment" --body "$env_id"
+    gh variable set ACQUIA_FILES_PATH --repo "$REPO" --env "$github_environment" --body "$files_path"
+    gh variable set SSL_DOMAINS --repo "$REPO" --env "$github_environment" --body "$domains"
+    CONFIGURED+=("$github_environment")
+
+    if [ -n "$ssh_url" ]; then
+      SSH_HOSTS+=("${ssh_url#*@}")
+    fi
+  fi
+done 3< <(jq -c '.[]' <<<"$SELECTED")
+
+bold "Repository variables"
+
+email_default=$(current_variable LETSENCRYPT_EMAIL)
+email_default=${email_default:-$(git config user.email 2>/dev/null || true)}
+email=$(ask "Email for Let's Encrypt notices (a shared mailbox is best)" "$email_default")
+
+if [ -n "$email" ] && [ "$email" != "$(current_variable LETSENCRYPT_EMAIL)" ]; then
+  gh variable set LETSENCRYPT_EMAIL --repo "$REPO" --body "$email"
+  info "Saved LETSENCRYPT_EMAIL."
+fi
+
+environments_current=$(current_variable SSL_ENVIRONMENTS)
+environments_current=$(jq -c 'if type == "array" then unique else empty end' <<<"${environments_current:-null}" 2>/dev/null || true)
+# Without SSL_ENVIRONMENTS the workflow falls back to the default three, so
+# those already configured by hand are kept, and unconfigured ones dropped.
+environments_base=$environments_current
+if [ -z "$environments_base" ]; then
+  environments_base='[]'
+
+  for environment in $(jq -r '.[]' <<<"$DEFAULT_ENVIRONMENTS"); do
+    if [ -n "$(current_variable SSL_DOMAINS "$environment")" ]; then
+      environments_base=$(jq -c --arg e "$environment" '. + [$e]' <<<"$environments_base")
+    fi
+  done
+fi
+
+environments_json=$(jq -cn --argjson current "$environments_base" '$current + $ARGS.positional | unique' --args "${CONFIGURED[@]}")
+info "Environments the scheduled run renews: $(jq -r 'join(", ")' <<<"$environments_json")"
+
+if [ "$environments_json" = "[]" ]; then
+  warn "No environments are configured, so SSL_ENVIRONMENTS was not saved."
+elif [ "$environments_json" != "$environments_current" ] && confirm "Save this list as SSL_ENVIRONMENTS?" y; then
+  gh variable set SSL_ENVIRONMENTS --repo "$REPO" --body "$environments_json"
+  info "Saved SSL_ENVIRONMENTS."
+  environments_current=$environments_json
+fi
+
+bold "SSH host keys"
+info "The workflow only connects to hosts listed in HOST_KNOWN_HOSTS."
+info "Check each fingerprint against what Acquia shows for the environment."
+
+known_hosts=$(current_variable HOST_KNOWN_HOSTS)
+scanned=""
+
+for host in $(printf '%s\n' "${SSH_HOSTS[@]}" | sort -u); do
+  if awk -v h="$host" '$1 == h { found = 1 } END { exit !found }' <<<"$known_hosts"; then
+    info "$host is already in HOST_KNOWN_HOSTS."
+    continue
+  fi
+
+  keys=$(ssh-keyscan -T 15 -t ed25519 "$host" 2>/dev/null || true)
+
+  if [ -z "$keys" ]; then
+    warn "Could not read the host key for $host."
+    continue
+  fi
+
+  info "$host: $(ssh-keygen -lf - <<<"$keys" | awk '{print $2}')"
+  scanned+="$keys"$'\n'
+done
+
+if [ -n "$scanned" ] && confirm "Add these host keys to HOST_KNOWN_HOSTS?" y; then
+  known_hosts=$(printf '%s\n%s' "$known_hosts" "$scanned" | awk 'NF && !seen[$0]++')
+  gh variable set HOST_KNOWN_HOSTS --repo "$REPO" --body "$known_hosts"
+  info "Saved HOST_KNOWN_HOSTS."
+fi
+
+bold "Repository secrets"
+existing_secrets=$(gh secret list --repo "$REPO" --json name -q '.[].name' 2>/dev/null || true)
+info "Already set: $(tr '\n' ' ' <<<"${existing_secrets:-none}")"
+
+if confirm "Store the API token entered above as ACLI_KEY and ACLI_SECRET?" y; then
+  printf '%s' "$ACLI_KEY" | gh secret set ACLI_KEY --repo "$REPO"
+  printf '%s' "$ACLI_SECRET" | gh secret set ACLI_SECRET --repo "$REPO"
+  info "Saved ACLI_KEY and ACLI_SECRET."
+fi
+
+ssh_default=y
+if grep -qx HOST_SSH_KEY <<<"$existing_secrets"; then
+  ssh_default=n
+fi
+
+if confirm "Set HOST_SSH_KEY, the key for deploys and challenge files?" "$ssh_default"; then
+  key_default="$HOME/.ssh/acquia_ci"
+  key_path=$(ask "Path to the private key (no passphrase)" "$key_default")
+  key_path=${key_path/#\~/$HOME}
+
+  [ -f "$key_path" ] || fail "$key_path does not exist. Create one with: ssh-keygen -t ed25519 -f $key_default -N ''"
+  public_key=$(ssh-keygen -y -P '' -f "$key_path" 2>/dev/null) || fail "$key_path is not a private key without a passphrase."
+
+  key_body=$(awk '{print $2}' <<<"$public_key")
+  if acli_json api:accounts:ssh-keys-list | jq -e --arg k "$key_body" 'any(.[]; (.public_key | split(" ")[1]) == $k)' >/dev/null; then
+    info "The public key is registered on the API token's Acquia account."
+  else
+    warn "The public key is not on the API token's Acquia account. Add it under Account settings > SSH keys"
+    warn "for a user with access to $APP_NAME, or deploys and renewals will fail:"
+    info "$public_key"
+  fi
+
+  gh secret set HOST_SSH_KEY --repo "$REPO" < "$key_path"
+  info "Saved HOST_SSH_KEY."
+fi
+
+unset ACLI_KEY ACLI_SECRET
+
+bold "Done"
+
+for environment in "${CONFIGURED[@]}"; do
+  info "Dry run $environment:"
+  info "  gh workflow run ssl-renew.yml --repo $REPO -f environment=$environment -f dry_run=true"
+done
+
+for environment in $(jq -r '.[]' <<<"${environments_current:-$DEFAULT_ENVIRONMENTS}"); do
+  if ! printf '%s\n' "${CONFIGURED[@]}" | grep -qx "$environment"; then
+    info "Note: '$environment' was not configured in this run, but the scheduled run includes it."
+  fi
+done
+
+info ""
+info "Each environment must serve a build containing the .htaccess challenge rule, with"
+info "Drupal installed so sites/default/files is linked. See Chapter 16."

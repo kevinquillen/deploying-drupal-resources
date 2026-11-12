@@ -1,0 +1,12 @@
+{
+  "extra": {
+    "drupal-scaffold": {
+      "file-mapping": {
+        "[web-root]/robots.txt": false,
+        "[web-root]/.htaccess": {
+          "prepend": "assets/scaffold/htaccess-prepend.txt"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,218 @@
+name: CI/CD
+
+on:
+  # Every branch builds, tests and deploys so that it can
+  # be previewed in a cloud environment. Pull requests
+  # build and test only.
+  push:
+    branches:
+      - '**'
+  pull_request:
+
+# A newer run for the same branch and event replaces an
+# older one that is still running.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+    github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SIMPLETEST_BASE_URL: http://localhost:8000
+  SIMPLETEST_DB: mysql://drupal:drupal@127.0.0.1/drupal
+  PHP_LOCAL_SERVER: localhost:8000
+  DB_HOST: 127.0.0.1
+  DB_PORT: 3306
+  DB_NAME: drupal
+  DB_USER: drupal
+  DB_PASSWORD: drupal
+
+jobs:
+  build:
+    name: Build (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.5']
+        experimental: [false]
+        include:
+          - php: '8.6'
+            experimental: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+        with:
+          php-version: ${{ matrix.php }}
+
+      - name: Composer install with dev dependencies
+        run: >-
+          composer install -n --optimize-autoloader
+          --ignore-platform-req='ext-*'
+
+      # Runs the same script as "ddev linter" so local and
+      # CI results agree. It skips itself when no custom
+      # module or theme exists.
+      - name: Run PHPCS and PHPStan
+        env:
+          DDEV_COMPOSER_ROOT: ${{ github.workspace }}
+          DDEV_DOCROOT: web
+        run: bash .ddev/commands/web/linter --full
+
+      - name: Save the build
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ./web
+            ./vendor
+          key: build-${{ matrix.php }}-${{ github.sha }}
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: build
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: drupal
+          MYSQL_ROOT_PASSWORD: drupal
+          MYSQL_USER: drupal
+          MYSQL_PASSWORD: drupal
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s --health-timeout=5s
+          --health-retries=3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+
+      - name: Restore the build
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ./web
+            ./vendor
+          key: build-8.5-${{ github.sha }}
+
+      - name: Composer install with dev dependencies
+        run: >-
+          composer install -n --optimize-autoloader
+          --ignore-platform-req='ext-*'
+
+      - name: Install Drupal
+        run: ./vendor/bin/drush site:install minimal -y
+
+      - name: Start the web server
+        working-directory: web
+        run: |
+          php -S "$PHP_LOCAL_SERVER" .ht.router.php \
+            > ../php-server.log 2>&1 &
+          curl -s -o /dev/null --retry 10 \
+            --retry-connrefused --retry-delay 1 \
+            "http://$PHP_LOCAL_SERVER/"
+
+      - name: Run PHPUnit
+        run: >-
+          ./vendor/bin/phpunit
+          --testsuite unit,kernel,functional
+
+      - name: Keep the browser output
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-output
+          path: |
+            web/sites/simpletest/browser_output
+            php-server.log
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+    # A pull request never deploys. Production deploys from
+    # tags, in the next chapter.
+    if: github.event_name == 'push'
+    environment:
+      name: >-
+        ${{ (github.ref_name == 'main'
+        || startsWith(github.ref_name, 'release/'))
+        && 'Stage' || 'Dev' }}
+    env:
+      SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+
+      - name: Composer install without dev dependencies
+        run: >-
+          composer install -n --no-dev --prefer-dist
+          --optimize-autoloader --ignore-platform-req='ext-*'
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Build the theme
+        working-directory: web/themes/custom/my_theme
+        run: |
+          npm ci
+          npm run build
+          rm -rf node_modules
+
+      - name: Set up SSH
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOST_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-agent -a "$SSH_AUTH_SOCK" > /dev/null
+          printf '%s\n' "$HOST_SSH_KEY" | ssh-add -
+
+      - name: Commit the build artifact
+        env:
+          BRANCH: ${{ github.ref_name }}-build
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add --force .
+          source=$(git rev-parse HEAD)
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          run="$run/actions/runs/$GITHUB_RUN_ID"
+          git commit --amend -C HEAD \
+            --trailer "Source-Commit: $source" \
+            --trailer "Build-Run: $run"
+
+      - name: Push to the host
+        env:
+          BRANCH: ${{ github.ref_name }}-build
+          HOST_GIT_URL: ${{ vars.HOST_GIT_URL }}
+          HOST_GIT_REMOTE: ${{ vars.HOST_GIT_REMOTE }}
+        run: |
+          git remote add "$HOST_GIT_REMOTE" "$HOST_GIT_URL"
+          git push --force "$HOST_GIT_REMOTE" "$BRANCH"

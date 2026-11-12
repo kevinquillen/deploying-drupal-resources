@@ -1,0 +1,34 @@
+name: Setup PHP
+description: Set up PHP and Composer for a job.
+
+inputs:
+  php-version:
+    description: The PHP version to install.
+    default: '8.5'
+
+runs:
+  using: composite
+  steps:
+    - name: Install PHP
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: ${{ inputs.php-version }}
+        extensions: gd
+
+    - name: Validate composer
+      run: composer validate
+      shell: bash
+
+    - name: Find the Composer cache
+      id: composer-cache
+      run: >-
+        echo "dir=$(composer config cache-dir)"
+        >> "$GITHUB_OUTPUT"
+      shell: bash
+
+    - name: Cache Composer downloads
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.composer-cache.outputs.dir }}
+        key: composer-${{ hashFiles('composer.lock') }}
+        restore-keys: composer-

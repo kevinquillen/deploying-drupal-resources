@@ -1,0 +1,14 @@
+# Serves Let's Encrypt challenges from the files directory.
+<IfModule mod_rewrite.c>
+  RewriteEngine on
+  RewriteRule ^\.well-known/(acme-challenge/[A-Za-z0-9_-]+)$ \
+    sites/default/files/$1 [END]
+</IfModule>
+
+# Sends every request made over plain HTTP to HTTPS.
+<IfModule mod_rewrite.c>
+  RewriteEngine on
+  RewriteCond %{HTTPS} off
+  RewriteCond %{HTTP:X-Forwarded-Proto} !https
+  RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+</IfModule>

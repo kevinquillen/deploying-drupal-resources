@@ -1,0 +1,46 @@
+name: npm Platform Check
+
+on:
+  pull_request:
+    paths:
+      - '**/package.json'
+      - '**/package-lock.json'
+      - '.nvmrc'
+      - '.github/workflows/npm-platform.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test npm install on ${{ matrix.os }}
+    # Runs only when NPM_PACKAGE_DIRECTORY is set. An unset
+    # repository variable is an empty string.
+    if: ${{ vars.NPM_PACKAGE_DIRECTORY != '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install NodeJS
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ./.nvmrc
+
+      - if: runner.os == 'Windows'
+        run: npm install -g win-node-env
+
+      - run: npm --prefix ${{ vars.NPM_PACKAGE_DIRECTORY }} ci
+      - run: >-
+          npm --prefix ${{ vars.NPM_PACKAGE_DIRECTORY }}
+          run build

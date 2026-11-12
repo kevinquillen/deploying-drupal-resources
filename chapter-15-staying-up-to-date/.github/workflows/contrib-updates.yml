@@ -1,0 +1,44 @@
+name: Drupal Contrib Updates
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 0 * * TUE,FRI'
+
+permissions:
+  contents: read
+
+jobs:
+  contrib-updates:
+    name: Update contributed modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+
+      - name: Update contributed modules
+        id: updates
+        uses: valicm/drupal-update@v6.0.0
+        with:
+          update_scope: contrib
+          update_type: semver-safe-update
+
+      - name: Open a pull request
+        if: steps.updates.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.UPDATE_TOKEN }}
+          add-paths: |
+            composer.json
+            composer.lock
+            patches.lock.json
+          branch: chore/update-drupal-contrib
+          delete-branch: true
+          commit-message: 'chore: update contributed modules'
+          title: 'chore: update contributed modules'
+          body: ${{ steps.updates.outputs.report }}

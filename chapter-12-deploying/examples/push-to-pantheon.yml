@@ -1,0 +1,31 @@
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+    # Dev is kept for releases, as Chapter 8 described.
+    if: >-
+      github.event_name == 'push'
+      && github.ref_name != 'main'
+    permissions:
+      contents: read
+      deployments: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+
+      - name: Composer install without dev dependencies
+        run: >-
+          composer install -n --no-dev --prefer-dist
+          --optimize-autoloader --ignore-platform-req='ext-*'
+
+      - name: Push to Pantheon
+        uses: pantheon-systems/push-to-pantheon@0.9.7
+        with:
+          ssh_key: ${{ secrets.PANTHEON_SSH_KEY }}
+          machine_token: ${{ secrets.PANTHEON_MACHINE_TOKEN }}
+          site: ${{ vars.PANTHEON_SITE }}
+          target_env_strategy: branch

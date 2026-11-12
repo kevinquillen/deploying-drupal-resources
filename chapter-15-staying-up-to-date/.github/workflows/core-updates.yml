@@ -1,0 +1,78 @@
+name: Drupal Core Updates
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 */6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  core-updates:
+    name: Update Drupal core
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+
+      - name: Check the core constraints
+        run: |
+          invalid=$(jq -r '
+            (.require // {}) + (."require-dev" // {})
+            | to_entries[]
+            | select(.key | test("^drupal/core(-.+)?$"))
+            | select(.value
+                | test("^~\\d+\\.\\d+\\.\\d+$")
+                  or test("^\\d+\\.\\d+\\.\\*$")
+                | not)
+            | "\(.key): \(.value)"' composer.json)
+
+          if [ -n "$invalid" ]; then
+            echo "::error::Use ~X.Y.0 for these:"
+            echo "$invalid"
+            exit 1
+          fi
+
+      - name: Update Drupal core
+        id: update
+        run: |
+          version() {
+            jq -r '.packages[]
+              | select(.name == "drupal/core")
+              | .version' composer.lock
+          }
+
+          echo "from=$(version)" >> "$GITHUB_OUTPUT"
+          composer update 'drupal/core-*' -W -n \
+            --ignore-platform-req='ext-*'
+          echo "to=$(version)" >> "$GITHUB_OUTPUT"
+
+      - name: Open a pull request
+        if: >-
+          steps.update.outputs.from !=
+          steps.update.outputs.to
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.UPDATE_TOKEN }}
+          add-paths: composer.lock
+          branch: chore/update-drupal-core
+          delete-branch: true
+          commit-message: >-
+            chore: update Drupal core to
+            ${{ steps.update.outputs.to }}
+          title: >-
+            chore: update Drupal core to
+            ${{ steps.update.outputs.to }}
+          body: |
+            Updates drupal/core-* from
+            ${{ steps.update.outputs.from }} to
+            ${{ steps.update.outputs.to }}.
+
+            Release notes:
+            https://www.drupal.org/project/drupal/releases/${{ steps.update.outputs.to }}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#
+# Deploys the branch this server runs whenever it's pushed.
+# Tags are kept, and deployed by hand with the deploy script.
+
+set -euo pipefail
+
+branch=$(git config deploy.branch || true)
+
+while read -r old new ref; do
+  if [ -n "$branch" ] && [ "$ref" = "refs/heads/$branch" ]; then
+    ./deploy "$branch"
+  elif [[ "$ref" == refs/tags/* ]]; then
+    echo "Received ${ref#refs/tags/}. Run deploy to deploy it."
+  fi
+done

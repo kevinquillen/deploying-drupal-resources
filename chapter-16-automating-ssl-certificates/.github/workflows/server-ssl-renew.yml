@@ -1,0 +1,321 @@
+name: Server SSL renewal
+
+on:
+  workflow_call:
+    inputs:
+      environments:
+        description: JSON list of GitHub Environment names
+        type: string
+        default: '["Dev", "Stage", "Production"]'
+      force:
+        description: Renew even if nothing is near expiry
+        type: boolean
+        default: false
+      dry_run:
+        description: Test against Let's Encrypt staging
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  CERTBOT_VERSION: 5.8.0
+  DRY_RUN: ${{ inputs.dry_run }}
+  FORCE: ${{ inputs.force }}
+
+jobs:
+  renew:
+    name: Renew SSL (${{ matrix.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ fromJSON(inputs.environments) }}
+    environment: ${{ matrix.environment }}
+    concurrency:
+      group: ssl-renew-${{ matrix.environment }}
+      cancel-in-progress: false
+    env:
+      SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+      SERVER_SSH: ${{ vars.SERVER_SSH }}
+      SERVER_FILES_PATH: ${{ vars.SERVER_FILES_PATH }}
+      SSL_DOMAINS: ${{ vars.SSL_DOMAINS }}
+      LETSENCRYPT_EMAIL: ${{ vars.LETSENCRYPT_EMAIL }}
+      SSL_RENEW_DAYS: ${{ vars.SSL_RENEW_DAYS || '30' }}
+    steps:
+      - name: Check the configuration
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          missing=()
+          for name in SERVER_SSH SERVER_FILES_PATH \
+            SSL_DOMAINS LETSENCRYPT_EMAIL \
+            HOST_SSH_KEY HOST_KNOWN_HOSTS
+          do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Not set: ${missing[*]}" >&2
+            exit 1
+          fi
+
+          if [[ ! $SSL_RENEW_DAYS =~ ^[0-9]+$ ]]; then
+            echo "SSL_RENEW_DAYS must be whole days." >&2
+            exit 1
+          fi
+
+          if [[ $SSL_DOMAINS == *"*"* ]]; then
+            echo "Wildcard domains aren't supported." >&2
+            exit 1
+          fi
+
+          pattern='^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$'
+          if [[ ! $SERVER_SSH =~ $pattern ]]; then
+            echo "SERVER_SSH must look like" \
+              "user@host." >&2
+            exit 1
+          fi
+
+          pattern='^/[A-Za-z0-9_./-]+$'
+          if [[ ! $SERVER_FILES_PATH =~ $pattern ]]; then
+            echo "SERVER_FILES_PATH must be an absolute" \
+              "path, without spaces or quotes." >&2
+            exit 1
+          fi
+
+          domains=$(jq -cn --arg d "$SSL_DOMAINS" '
+            reduce ($d | splits("[,\\s]+")
+              | select(length > 0) | ascii_downcase) as $x
+              ([]; if index([$x]) then .
+                else . + [$x] end)')
+
+          if [ "$(jq length <<<"$domains")" -eq 0 ]; then
+            echo "SSL_DOMAINS has no domains in it." >&2
+            exit 1
+          fi
+
+          echo "DOMAINS_JSON=$domains" >> "$GITHUB_ENV"
+          echo "LE_DIR=$RUNNER_TEMP/acme" >> "$GITHUB_ENV"
+
+      - name: Check the current certificates
+        id: check
+        run: |
+          renew=false
+
+          for domain in $(jq -r '.[]' <<<"$DOMAINS_JSON")
+          do
+            expires=$(timeout 10 openssl s_client \
+              -connect "$domain:443" \
+              -servername "$domain" < /dev/null \
+              2> /dev/null | openssl x509 -noout \
+              -enddate 2> /dev/null | cut -d= -f2 || true)
+
+            if [ -z "$expires" ]; then
+              echo "$domain: no certificate served."
+              renew=true
+              continue
+            fi
+
+            left=$(( ($(date -d "$expires" +%s)
+              - $(date +%s)) / 86400 ))
+            echo "$domain: expires $expires ($left days)."
+
+            if [ "$left" -le "$SSL_RENEW_DAYS" ]; then
+              renew=true
+            fi
+          done
+
+          if [ "$FORCE" = true ] || [ "$DRY_RUN" = true ]
+          then
+            renew=true
+          fi
+
+          echo "Renew: $renew"
+          echo "renew=$renew" >> "$GITHUB_OUTPUT"
+
+      - name: Set up SSH
+        id: ssh
+        if: steps.check.outputs.renew == 'true'
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOST_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-agent -a "$SSH_AUTH_SOCK" > /dev/null
+          printf '%s\n' "$HOST_SSH_KEY" | ssh-add -
+
+          ssh "$SERVER_SSH" \
+            "test -d '$SERVER_FILES_PATH'" || {
+            echo "Can't reach $SERVER_FILES_PATH" \
+              "on $SERVER_SSH." >&2
+            exit 1
+          }
+
+      - name: Install certbot
+        if: steps.check.outputs.renew == 'true'
+        run: pipx install "certbot==$CERTBOT_VERSION"
+
+      - name: Write the challenge hook
+        if: steps.check.outputs.renew == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/acme-hook.sh" <<'HOOK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          dir="$SERVER_FILES_PATH/acme-challenge"
+          token=$CERTBOT_TOKEN
+          answer=$CERTBOT_VALIDATION
+
+          # Both are quoted into a command run over SSH.
+          if [[ ! $token =~ ^[A-Za-z0-9_-]+$ ]] ||
+            [[ ! $answer =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            echo "Unexpected token characters." >&2
+            exit 1
+          fi
+
+          ssh "$SERVER_SSH" "mkdir -p '$dir' &&
+            printf '%s' '$answer' > '$dir/$token'"
+
+          url="http://$CERTBOT_DOMAIN"
+          url+="/.well-known/acme-challenge/$token"
+
+          for attempt in $(seq 1 12); do
+            body=$(curl -sSfL --insecure --max-time 10 \
+              "$url" || true)
+
+            if [ "$body" = "$answer" ]; then
+              echo "Challenge served on $CERTBOT_DOMAIN."
+              exit 0
+            fi
+
+            echo "Attempt $attempt: not served yet."
+            sleep 5
+          done
+
+          echo "$url never served the challenge." >&2
+          exit 1
+          HOOK
+
+          chmod +x "$RUNNER_TEMP/acme-hook.sh"
+
+      - name: Get a certificate from Let's Encrypt
+        if: steps.check.outputs.renew == 'true'
+        run: |
+          args=()
+          for domain in $(jq -r '.[]' <<<"$DOMAINS_JSON")
+          do
+            args+=(-d "$domain")
+          done
+
+          if [ "$DRY_RUN" = true ]; then
+            args+=(--dry-run)
+          fi
+
+          certbot certonly --non-interactive \
+            --agree-tos --no-eff-email \
+            --email "$LETSENCRYPT_EMAIL" \
+            --manual --preferred-challenges http \
+            --manual-auth-hook "$RUNNER_TEMP/acme-hook.sh" \
+            --key-type rsa --rsa-key-size 2048 \
+            --cert-name server \
+            --config-dir "$LE_DIR/config" \
+            --work-dir "$LE_DIR/work" \
+            --logs-dir "$LE_DIR/logs" \
+            "${args[@]}"
+
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run passed. Nothing was changed."
+            exit 0
+          fi
+
+          live="$LE_DIR/config/live/server"
+          for file in cert.pem privkey.pem fullchain.pem; do
+            if [ ! -s "$live/$file" ]; then
+              echo "certbot didn't write $file." >&2
+              exit 1
+            fi
+          done
+
+          cert_key=$(openssl x509 -noout -pubkey \
+            -in "$live/cert.pem")
+          key=$(openssl pkey -pubout \
+            -in "$live/privkey.pem")
+
+          if [ "$cert_key" != "$key" ]; then
+            echo "Certificate and key don't match." >&2
+            exit 1
+          fi
+
+          while IFS= read -r line; do
+            if [ -n "$line" ] && [[ $line != -----* ]]; then
+              echo "::add-mask::$line"
+            fi
+          done < <(cat "$live"/*.pem)
+
+          openssl x509 -in "$live/cert.pem" -noout \
+            -subject -enddate -ext subjectAltName
+          echo "LIVE_DIR=$live" >> "$GITHUB_ENV"
+
+      - name: Remove the challenge files
+        if: always() && steps.ssh.outcome == 'success'
+        run: >-
+          ssh "$SERVER_SSH"
+          "rm -rf '$SERVER_FILES_PATH/acme-challenge'"
+
+      - name: Install the certificate on the server
+        id: install
+        if: >-
+          steps.check.outputs.renew == 'true'
+          && env.DRY_RUN != 'true'
+        run: |
+          ssh "$SERVER_SSH" 'mkdir -p -m 700 certs'
+          scp -q "$LIVE_DIR/fullchain.pem" \
+            "$LIVE_DIR/privkey.pem" "$SERVER_SSH:certs/"
+          ssh "$SERVER_SSH" sudo /usr/local/bin/install-cert
+
+      - name: Check the new certificate is being served
+        if: steps.install.outcome == 'success'
+        run: |
+          fingerprint() {
+            openssl x509 -noout -fingerprint -sha256
+          }
+
+          expected=$(fingerprint < "$LIVE_DIR/cert.pem")
+
+          for domain in $(jq -r '.[]' <<<"$DOMAINS_JSON")
+          do
+            served=""
+
+            for attempt in $(seq 1 20); do
+              served=$(timeout 10 openssl s_client \
+                -connect "$domain:443" \
+                -servername "$domain" \
+                < /dev/null 2> /dev/null \
+                | fingerprint 2> /dev/null || true)
+
+              if [ "$served" = "$expected" ]; then
+                echo "$domain serves the new certificate."
+                break
+              fi
+
+              echo "Attempt $attempt: not served yet."
+              sleep 30
+            done
+
+            if [ "$served" != "$expected" ]; then
+              echo "$domain still isn't serving the new" \
+                "certificate after about 10 minutes." >&2
+              exit 1
+            fi
+          done

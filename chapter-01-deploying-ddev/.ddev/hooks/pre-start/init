@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+
+set -e
+
+PROJECT_NAME=$DDEV_PROJECT
+
+if [ "$PROJECT_NAME" == "PROJECT_NAME" ]; then
+  echo "The project name in .ddev/config.yaml is still"
+  echo "the default of PROJECT_NAME. Set it and try again."
+  exit 1
+fi
+
+if [ ! -d ".git/hooks" ]; then
+  echo "No git directory detected yet."
+  echo "Git hooks will not be copied."
+  exit 0
+fi
+
+for hook in .ddev/git/hooks/*; do
+  [ -f "$hook" ] || continue
+
+  name=$(basename "$hook")
+  echo "Copying $name to .git/hooks."
+  cp "$hook" .git/hooks
+  chmod +x ".git/hooks/$name"
+done

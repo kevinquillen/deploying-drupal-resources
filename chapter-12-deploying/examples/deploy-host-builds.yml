@@ -1,0 +1,37 @@
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+    if: github.event_name == 'push'
+    environment:
+      name: >-
+        ${{ (github.ref_name == 'main'
+        || startsWith(github.ref_name, 'release/'))
+        && 'Stage' || 'Dev' }}
+    env:
+      SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up SSH
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOST_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-agent -a "$SSH_AUTH_SOCK" > /dev/null
+          printf '%s\n' "$HOST_SSH_KEY" | ssh-add -
+
+      - name: Push to the host
+        env:
+          BRANCH: ${{ github.ref_name }}
+          HOST_GIT_URL: ${{ vars.HOST_GIT_URL }}
+          HOST_GIT_REMOTE: ${{ vars.HOST_GIT_REMOTE }}
+        run: |
+          git remote add "$HOST_GIT_REMOTE" "$HOST_GIT_URL"
+          git push --force "$HOST_GIT_REMOTE" "$BRANCH"

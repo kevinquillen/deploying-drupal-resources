@@ -1,0 +1,37 @@
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: release
+    if: needs.release.outputs.version != ''
+    environment:
+      name: >-
+        ${{ github.ref_name == 'main'
+        && 'Production' || 'Stage' }}
+    env:
+      SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.release.outputs.version }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up SSH
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOST_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-agent -a "$SSH_AUTH_SOCK" > /dev/null
+          printf '%s\n' "$HOST_SSH_KEY" | ssh-add -
+
+      - name: Push the tag to the host
+        env:
+          HOST_GIT_URL: ${{ vars.HOST_GIT_URL }}
+          HOST_GIT_REMOTE: ${{ vars.HOST_GIT_REMOTE }}
+        run: |
+          git remote add "$HOST_GIT_REMOTE" "$HOST_GIT_URL"
+          git push "$HOST_GIT_REMOTE" "$VERSION"

@@ -1,0 +1,6 @@
+workflows:
+  clone_database:
+    after:
+      - type: webphp
+        description: Sanitize the database
+        script: private/scripts/sanitize.php

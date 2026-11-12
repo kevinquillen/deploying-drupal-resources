@@ -1,0 +1,67 @@
+name: CI/CD
+
+on:
+  # Every branch builds, tests and deploys so that it can
+  # be previewed in a cloud environment. Pull requests
+  # build and test only.
+  push:
+    branches:
+      - '**'
+  pull_request:
+
+# A newer run for the same branch and event replaces an
+# older one that is still running.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+    github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.5']
+        experimental: [false]
+        include:
+          - php: '8.6'
+            experimental: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP and Composer
+        uses: ./.github/actions/setup
+        with:
+          php-version: ${{ matrix.php }}
+
+      - name: Composer install with dev dependencies
+        run: >-
+          composer install -n --optimize-autoloader
+          --ignore-platform-req='ext-*'
+
+      # Runs the same script as "ddev linter" so local and
+      # CI results agree. It skips itself when no custom
+      # module or theme exists.
+      - name: Run PHPCS and PHPStan
+        env:
+          DDEV_COMPOSER_ROOT: ${{ github.workspace }}
+          DDEV_DOCROOT: web
+        run: bash .ddev/commands/web/linter --full
+
+      - name: Save the build
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ./web
+            ./vendor
+          key: build-${{ matrix.php }}-${{ github.sha }}

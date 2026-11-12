@@ -1,0 +1,54 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    ":semanticCommitTypeAll(chore)",
+    ":semanticCommitScopeDisabled"
+  ],
+  "branchPrefix": "chore/renovate-",
+  "ignorePaths": ["**/node_modules/**", "**/vendor/**"],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "labels": ["security"]
+  },
+  "minimumReleaseAge": "1 day",
+  "packageRules": [
+    {
+      "matchManagers": ["composer", "npm"],
+      "rangeStrategy": "in-range-only"
+    },
+    {
+      "matchManagers": ["composer", "npm"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["drupal/core-*"],
+      "groupName": "Drupal core",
+      "minimumReleaseAge": null
+    },
+    {
+      "matchPackageNames": ["drupal/core-*"],
+      "matchUpdateTypes": ["minor"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["drupal/**", "!drupal/core-*"],
+      "groupName": "Drupal contributed projects",
+      "schedule": ["* 0-3 * * 2,5"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["devDependencies"],
+      "groupName": "npm build and test tools",
+      "schedule": ["* 0-3 * * 1"]
+    },
+    {
+      "matchManagers": ["npm"],
+      "matchFileNames": ["web/themes/custom/**"],
+      "matchDepTypes": ["dependencies"],
+      "labels": ["theme"]
+    }
+  ]
+}

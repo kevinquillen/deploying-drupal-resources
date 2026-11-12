@@ -1,0 +1,75 @@
+name: npm Security Updates
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 1 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  npm-security-updates:
+    name: Fix vulnerable npm packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Fix vulnerable packages
+        id: fix
+        run: |
+          report="$RUNNER_TEMP/report.md"
+          audit="$RUNNER_TEMP/audit.txt"
+          echo "What npm audit found:" > "$report"
+          found=
+
+          for lock in $(git ls-files '*package-lock.json')
+          do
+            dir=$(dirname "$lock")
+
+            npm --prefix "$dir" audit --package-lock-only \
+              > "$audit" && continue
+
+            found=true
+            {
+              printf '\n### %s\n\n```\n' "$dir"
+              cat "$audit"
+              printf '```\n'
+            } >> "$report"
+
+            npm --prefix "$dir" audit fix \
+              --package-lock-only --ignore-scripts || true
+
+            npm --prefix "$dir" audit --package-lock-only \
+              > /dev/null ||
+              echo "remaining=true" >> "$GITHUB_OUTPUT"
+          done
+
+          if [ -n "$found" ]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Open a pull request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ secrets.UPDATE_TOKEN }}
+          add-paths: '*package-lock.json'
+          branch: chore/npm-security-updates
+          delete-branch: true
+          commit-message: 'chore: fix npm vulnerabilities'
+          title: 'chore: fix npm vulnerabilities'
+          body-path: ${{ runner.temp }}/report.md
+
+      - name: Fail if anything is still vulnerable
+        if: steps.fix.outputs.remaining == 'true'
+        run: |
+          echo "Some vulnerabilities need a person." >&2
+          exit 1

@@ -1,0 +1,18 @@
+name: my-drupal-site
+type: drupal12
+docroot: web
+php_version: "8.5"
+webserver_type: nginx-fpm
+database:
+    type: mariadb
+    version: "11.8"
+nodejs_version: "24"
+web_environment:
+  - SIMPLETEST_BASE_URL=http://web
+  - SIMPLETEST_DB=mysql://db:db@db/db
+  - DTT_HTML_OUTPUT_DIRECTORY=sites/simpletest/browser_output
+  - DTT_SCREENSHOT_REPORT_DIRECTORY=sites/simpletest/browser_output
+fail_on_hook_fail: true
+hooks:
+  pre-start:
+    - exec-host: .ddev/hooks/pre-start/init

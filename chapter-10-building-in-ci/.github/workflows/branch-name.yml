@@ -1,0 +1,30 @@
+name: Branch Name Check
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  check_branch_name:
+    name: Enforce branch naming convention.
+    runs-on: ubuntu-slim
+    steps:
+      - name: Check the branch name
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          types='feature|bugfix|hotfix|release|chore'
+
+          # main is merged into release branches by pull request.
+          if [ "$BRANCH" = main ]; then
+            exit 0
+          fi
+
+          if ! printf '%s\n' "$BRANCH" \
+            | grep -Eq "^($types)/"; then
+            echo "Branch $BRANCH needs one of these prefixes:"
+            echo "  ${types//|/\/ }/"
+            exit 1
+          fi

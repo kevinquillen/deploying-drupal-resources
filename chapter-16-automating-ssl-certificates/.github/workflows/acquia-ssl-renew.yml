@@ -1,0 +1,500 @@
+name: Acquia SSL renewal
+
+on:
+  workflow_call:
+    inputs:
+      environments:
+        description: JSON list of GitHub Environment names
+        type: string
+        default: '["Dev", "Stage", "Production"]'
+      force:
+        description: Renew even if nothing is near expiry
+        type: boolean
+        default: false
+      dry_run:
+        description: Test against Let's Encrypt staging
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+env:
+  ACLI_VERSION: 4.3.2
+  ACLI_SHA256: >-
+    2cab26c525dadbff0f435b3cd053f1e142ef849cb05adcbd9c4a4a990632e840
+  CERTBOT_VERSION: 5.8.0
+  DRY_RUN: ${{ inputs.dry_run }}
+  FORCE: ${{ inputs.force }}
+  ITEMS: >-
+    if type == "array" then .
+    else ._embedded.items end
+
+jobs:
+  renew:
+    name: Renew SSL (${{ matrix.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ fromJSON(inputs.environments) }}
+    environment: ${{ matrix.environment }}
+    concurrency:
+      group: ssl-renew-${{ matrix.environment }}
+      cancel-in-progress: false
+    env:
+      SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+      ACLI_KEY: ${{ secrets.ACLI_KEY }}
+      ACLI_SECRET: ${{ secrets.ACLI_SECRET }}
+      ACQUIA_ENVIRONMENT_ID: >-
+        ${{ vars.ACQUIA_ENVIRONMENT_ID }}
+      ACQUIA_FILES_PATH: ${{ vars.ACQUIA_FILES_PATH }}
+      SSL_DOMAINS: ${{ vars.SSL_DOMAINS }}
+      LETSENCRYPT_EMAIL: ${{ vars.LETSENCRYPT_EMAIL }}
+      SSL_CERT_LABEL_PREFIX: >-
+        ${{ vars.SSL_CERT_LABEL_PREFIX || 'LE Cert' }}
+      SSL_RENEW_DAYS: ${{ vars.SSL_RENEW_DAYS || '30' }}
+    steps:
+      - name: Check the configuration
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          missing=()
+          for name in ACQUIA_ENVIRONMENT_ID \
+            ACQUIA_FILES_PATH SSL_DOMAINS \
+            LETSENCRYPT_EMAIL ACLI_KEY ACLI_SECRET \
+            HOST_SSH_KEY HOST_KNOWN_HOSTS
+          do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Not set: ${missing[*]}" >&2
+            exit 1
+          fi
+
+          if [[ ! $SSL_RENEW_DAYS =~ ^[0-9]+$ ]]; then
+            echo "SSL_RENEW_DAYS must be whole days." >&2
+            exit 1
+          fi
+
+          if [[ $SSL_DOMAINS == *"*"* ]]; then
+            echo "Wildcard domains aren't supported." >&2
+            exit 1
+          fi
+
+          pattern='^/[A-Za-z0-9_./-]+$'
+          if [[ ! $ACQUIA_FILES_PATH =~ $pattern ]]; then
+            echo "ACQUIA_FILES_PATH must be an absolute" \
+              "path, without spaces or quotes." >&2
+            exit 1
+          fi
+
+          domains=$(jq -cn --arg d "$SSL_DOMAINS" '
+            reduce ($d | splits("[,\\s]+")
+              | select(length > 0) | ascii_downcase) as $x
+              ([]; if index([$x]) then .
+                else . + [$x] end)')
+
+          if [ "$(jq length <<<"$domains")" -eq 0 ]; then
+            echo "SSL_DOMAINS has no domains in it." >&2
+            exit 1
+          fi
+
+          echo "DOMAINS_JSON=$domains" >> "$GITHUB_ENV"
+          echo "LE_DIR=$RUNNER_TEMP/acme" >> "$GITHUB_ENV"
+
+      - name: Install Acquia CLI
+        run: |
+          releases=github.com/acquia/cli/releases/download
+          curl -fsSL -o acli.phar \
+            "https://$releases/$ACLI_VERSION/acli.phar"
+          sha256sum --check <<<"$ACLI_SHA256  acli.phar"
+          chmod +x acli.phar
+          sudo mv acli.phar /usr/local/bin/acli
+
+      - name: Check the current certificates
+        id: check
+        run: |
+          certs=$(
+            acli -n api:environments:certificate-list \
+              "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS"
+          )
+          renew=false
+
+          # Replacing a certificate that also covers other
+          # domains would leave those domains without one.
+          shared=$(jq -r --argjson domains "$DOMAINS_JSON" '
+            .[] | select(.flags.active
+              and (.flags.legacy | not)
+              and any(.domains[]?;
+                ascii_downcase | IN($domains[]))
+              and any(.domains[]?;
+                ascii_downcase | IN($domains[]) | not))
+            | "\(.id) \(.label // "")"' <<<"$certs")
+
+          if [ -n "$shared" ]; then
+            echo "These certificates cover domains that" \
+              "aren't in SSL_DOMAINS too:" >&2
+            echo "$shared" >&2
+            exit 1
+          fi
+
+          for domain in $(jq -r '.[]' <<<"$DOMAINS_JSON")
+          do
+            expires=$(jq -r --arg d "$domain" '
+              [.[] | select(.flags.active
+                and any(.domains[]?; ascii_downcase == $d))
+                | .expires_at | select(. != null)]
+              | sort | last // ""' <<<"$certs")
+
+            if [ -z "$expires" ]; then
+              echo "$domain: no active certificate."
+              renew=true
+              continue
+            fi
+
+            left=$(( ($(date -d "$expires" +%s)
+              - $(date +%s)) / 86400 ))
+            echo "$domain: expires $expires ($left days)."
+
+            if [ "$left" -le "$SSL_RENEW_DAYS" ]; then
+              renew=true
+            fi
+          done
+
+          if [ "$FORCE" = true ] || [ "$DRY_RUN" = true ]
+          then
+            renew=true
+          fi
+
+          echo "Renew: $renew"
+          echo "renew=$renew" >> "$GITHUB_OUTPUT"
+
+      - name: Set up SSH
+        id: ssh
+        if: steps.check.outputs.renew == 'true'
+        env:
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
+          HOST_KNOWN_HOSTS: ${{ vars.HOST_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$HOST_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-agent -a "$SSH_AUTH_SOCK" > /dev/null
+          printf '%s\n' "$HOST_SSH_KEY" | ssh-add -
+
+          ssh_url=$(acli -n api:environments:find \
+            "$ACQUIA_ENVIRONMENT_ID" | jq -r '.ssh_url')
+          pattern='^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+$'
+
+          if [[ ! $ssh_url =~ $pattern ]]; then
+            echo "No SSH address for the environment." >&2
+            exit 1
+          fi
+
+          ssh "$ssh_url" "test -d '$ACQUIA_FILES_PATH'" || {
+            echo "Can't reach $ACQUIA_FILES_PATH" \
+              "on $ssh_url." >&2
+            exit 1
+          }
+
+          echo "ACQUIA_SSH_URL=$ssh_url" >> "$GITHUB_ENV"
+
+      - name: Install certbot
+        if: steps.check.outputs.renew == 'true'
+        run: pipx install "certbot==$CERTBOT_VERSION"
+
+      - name: Write the challenge hook
+        if: steps.check.outputs.renew == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/acme-hook.sh" <<'HOOK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          dir="$ACQUIA_FILES_PATH/acme-challenge"
+          token=$CERTBOT_TOKEN
+          answer=$CERTBOT_VALIDATION
+
+          # Both are quoted into a command run over SSH.
+          if [[ ! $token =~ ^[A-Za-z0-9_-]+$ ]] ||
+            [[ ! $answer =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            echo "Unexpected token characters." >&2
+            exit 1
+          fi
+
+          ssh "$ACQUIA_SSH_URL" "mkdir -p '$dir' &&
+            printf '%s' '$answer' > '$dir/$token'"
+
+          url="http://$CERTBOT_DOMAIN"
+          url+="/.well-known/acme-challenge/$token"
+
+          for attempt in $(seq 1 12); do
+            body=$(curl -sSfL --insecure --max-time 10 \
+              "$url" || true)
+
+            if [ "$body" = "$answer" ]; then
+              echo "Challenge served on $CERTBOT_DOMAIN."
+              exit 0
+            fi
+
+            echo "Attempt $attempt: not served yet."
+            sleep 5
+          done
+
+          echo "$url never served the challenge." >&2
+          exit 1
+          HOOK
+
+          chmod +x "$RUNNER_TEMP/acme-hook.sh"
+
+      - name: Get a certificate from Let's Encrypt
+        if: steps.check.outputs.renew == 'true'
+        run: |
+          args=()
+          for domain in $(jq -r '.[]' <<<"$DOMAINS_JSON")
+          do
+            args+=(-d "$domain")
+          done
+
+          if [ "$DRY_RUN" = true ]; then
+            args+=(--dry-run)
+          fi
+
+          certbot certonly --non-interactive \
+            --agree-tos --no-eff-email \
+            --email "$LETSENCRYPT_EMAIL" \
+            --manual --preferred-challenges http \
+            --manual-auth-hook "$RUNNER_TEMP/acme-hook.sh" \
+            --key-type rsa --rsa-key-size 2048 \
+            --cert-name acquia \
+            --config-dir "$LE_DIR/config" \
+            --work-dir "$LE_DIR/work" \
+            --logs-dir "$LE_DIR/logs" \
+            "${args[@]}"
+
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run passed. Acquia wasn't changed."
+            exit 0
+          fi
+
+          live="$LE_DIR/config/live/acquia"
+          for file in cert.pem privkey.pem chain.pem; do
+            if [ ! -s "$live/$file" ]; then
+              echo "certbot didn't write $file." >&2
+              exit 1
+            fi
+          done
+
+          cert_key=$(openssl x509 -noout -pubkey \
+            -in "$live/cert.pem")
+          key=$(openssl pkey -pubout \
+            -in "$live/privkey.pem")
+
+          if [ "$cert_key" != "$key" ]; then
+            echo "Certificate and key don't match." >&2
+            exit 1
+          fi
+
+          while IFS= read -r line; do
+            if [ -n "$line" ] && [[ $line != -----* ]]; then
+              echo "::add-mask::$line"
+            fi
+          done < <(cat "$live"/*.pem)
+
+          openssl x509 -in "$live/cert.pem" -noout \
+            -subject -enddate -ext subjectAltName
+          echo "LIVE_DIR=$live" >> "$GITHUB_ENV"
+
+      - name: Remove the challenge files
+        if: always() && steps.ssh.outcome == 'success'
+        run: >-
+          ssh "$ACQUIA_SSH_URL"
+          "rm -rf '$ACQUIA_FILES_PATH/acme-challenge'"
+
+      - name: Upload the certificate to Acquia
+        id: upload
+        if: >-
+          steps.check.outputs.renew == 'true'
+          && env.DRY_RUN != 'true'
+        run: |
+          cert="$LIVE_DIR/cert.pem"
+          chain="$LIVE_DIR/chain.pem"
+          key="$LIVE_DIR/privkey.pem"
+
+          from=$(openssl x509 -in "$cert" -noout -startdate)
+          to=$(openssl x509 -in "$cert" -noout -enddate)
+          from=$(date -u -d "${from#*=}" +%-m/%Y)
+          to=$(date -u -d "${to#*=}" +%-m/%Y)
+          issued=$(date -u -r "$cert" '+%Y-%m-%d %H:%M')
+          label="$SSL_CERT_LABEL_PREFIX $from - $to"
+          label+=" ($issued UTC)"
+
+          acli -n api:environments:certificate-create \
+            --ca_certificates="$(cat "$chain")" \
+            --label="$label" --task-wait -- \
+            "$ACQUIA_ENVIRONMENT_ID" \
+            "$(cat "$cert")" "$(cat "$key")"
+
+          certs=$(
+            acli -n api:environments:certificate-list \
+              "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS"
+          )
+          id=$(jq -r --rawfile pem "$cert" '
+            def flat: gsub("\\s"; "");
+            .[] | select((.certificate // "" | flat)
+              == ($pem | flat)) | .id' <<<"$certs")
+
+          if [ "$(wc -w <<<"$id")" -ne 1 ]; then
+            echo "Expected one matching certificate," \
+              "found: '$id'." >&2
+            exit 1
+          fi
+
+          echo "Installed certificate $id ($label)."
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Activate the new certificate
+        if: steps.upload.outcome == 'success'
+        env:
+          NEW_ID: ${{ steps.upload.outputs.id }}
+        run: |
+          acli -n api:environments:certificate-activate \
+            "$ACQUIA_ENVIRONMENT_ID" "$NEW_ID" --task-wait
+
+          active=$(
+            acli -n api:environments:certificate-find \
+              "$ACQUIA_ENVIRONMENT_ID" "$NEW_ID" \
+              | jq -r '.flags.active'
+          )
+
+          if [ "$active" != true ]; then
+            echo "Certificate $NEW_ID isn't active." >&2
+            exit 1
+          fi
+
+      - name: Deactivate the previous certificates
+        id: deactivate
+        if: steps.upload.outcome == 'success'
+        env:
+          NEW_ID: ${{ steps.upload.outputs.id }}
+        run: |
+          list() {
+            acli -n api:environments:certificate-list \
+              "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS"
+          }
+
+          old=$(list | jq -r --argjson new "$NEW_ID" \
+            --argjson domains "$DOMAINS_JSON" '
+            .[] | select(.flags.active
+              and (.flags.legacy | not) and .id != $new
+              and any(.domains[]?;
+                ascii_downcase | IN($domains[])))
+            | .id')
+
+          for id in $old; do
+            echo "Deactivating certificate $id."
+            acli -n api:environments:certificate-deactivate \
+              "$ACQUIA_ENVIRONMENT_ID" "$id" --task-wait
+          done
+
+          certs=$(list)
+          for id in $old; do
+            if jq -e --argjson id "$id" \
+              'any(.[]; .id == $id and .flags.active)' \
+              <<<"$certs" > /dev/null; then
+              echo "Certificate $id is still active." >&2
+              exit 1
+            fi
+          done
+
+          old_ids=$(tr '\n' ' ' <<<"$old")
+          echo "ids=$old_ids" >> "$GITHUB_OUTPUT"
+
+      - name: Clear caches
+        if: steps.upload.outcome == 'success'
+        run: |
+          mapfile -t hosts < <(
+            acli -n api:environments:domain-list \
+              "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS" \
+              | jq -r '.[] | select(.flags.wildcard | not)
+                | .hostname'
+          )
+
+          if [ "${#hosts[@]}" -eq 0 ]; then
+            echo "No domains found on the environment." >&2
+            exit 1
+          fi
+
+          acli -n api:environments:clear-caches \
+            --task-wait "$ACQUIA_ENVIRONMENT_ID" \
+            "${hosts[@]}"
+
+      - name: Check the new certificate is being served
+        if: steps.upload.outcome == 'success'
+        run: |
+          fingerprint() {
+            openssl x509 -noout -fingerprint -sha256
+          }
+
+          expected=$(fingerprint < "$LIVE_DIR/cert.pem")
+
+          for domain in $(jq -r '.[]' <<<"$DOMAINS_JSON")
+          do
+            served=""
+
+            for attempt in $(seq 1 20); do
+              served=$(timeout 10 openssl s_client \
+                -connect "$domain:443" \
+                -servername "$domain" \
+                < /dev/null 2> /dev/null \
+                | fingerprint 2> /dev/null || true)
+
+              if [ "$served" = "$expected" ]; then
+                echo "$domain serves the new certificate."
+                break
+              fi
+
+              echo "Attempt $attempt: not served yet."
+              sleep 30
+            done
+
+            if [ "$served" != "$expected" ]; then
+              echo "$domain still isn't serving the new" \
+                "certificate after about 10 minutes." >&2
+              exit 1
+            fi
+          done
+
+      - name: Delete old certificates
+        if: steps.upload.outcome == 'success'
+        env:
+          KEEP: >-
+            ${{ steps.upload.outputs.id }}
+            ${{ steps.deactivate.outputs.ids }}
+        run: |
+          certs=$(
+            acli -n api:environments:certificate-list \
+              "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS"
+          )
+          stale=$(jq -r --arg p "$SSL_CERT_LABEL_PREFIX " \
+            --arg keep "$KEEP" '
+            ($keep | [splits(" +") | select(length > 0)
+              | tonumber]) as $ids
+            | .[] | select((.flags.active | not)
+              and ((.label // "") | startswith($p))
+              and (.id | IN($ids[]) | not))
+            | .id' <<<"$certs")
+
+          for id in $stale; do
+            echo "Deleting certificate $id."
+            acli -n api:environments:certificate-delete \
+              "$ACQUIA_ENVIRONMENT_ID" "$id" --task-wait
+          done

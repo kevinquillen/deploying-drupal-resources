@@ -1,0 +1,6 @@
+applications:
+  drupal:
+    hooks:
+      deploy: |
+        set -e
+        drush -y deploy
