@@ -35,7 +35,7 @@ rm -rf node_modules
 
 if ! drush deploy -y; then
   echo "drush deploy failed for $ref." >&2
-  drush maint:set 0
+  echo "The site stays in maintenance mode." >&2
   exit 1
 fi
 

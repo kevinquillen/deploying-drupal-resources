@@ -16,7 +16,7 @@ drush maint:set 1
 
 if ! drush deploy -y; then
   echo "drush deploy failed on $site.$target_env."
-  drush maint:set 0
+  echo "The site stays in maintenance mode."
   exit 1
 fi
 
