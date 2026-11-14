@@ -279,10 +279,9 @@ jobs:
           steps.check.outputs.renew == 'true'
           && env.DRY_RUN != 'true'
         run: |
-          ssh "$SERVER_SSH" 'mkdir -p -m 700 certs'
-          scp -q "$LIVE_DIR/fullchain.pem" \
-            "$LIVE_DIR/privkey.pem" "$SERVER_SSH:certs/"
-          ssh "$SERVER_SSH" sudo /usr/local/bin/install-cert
+          cat "$LIVE_DIR/privkey.pem" \
+            "$LIVE_DIR/fullchain.pem" |
+            ssh "$SERVER_SSH" sudo /usr/local/bin/install-cert
 
       - name: Check the new certificate is being served
         if: steps.install.outcome == 'success'
