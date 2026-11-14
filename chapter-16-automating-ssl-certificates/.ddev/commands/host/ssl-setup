@@ -212,7 +212,7 @@ while IFS= read -r -u 3 environment; do
     fi
 
     if [ "$DIG_AVAILABLE" = "true" ]; then
-      resolved=$(dig +short "$domain" A | grep -E '^[0-9.]+$' | tr '\n' ' ' | sed 's/ $//')
+      resolved=$(dig +short "$domain" A | grep -E '^[0-9.]+$' | tr '\n' ' ' | sed 's/ $//') || true
 
       if [ -z "$resolved" ]; then
         warn "$domain does not resolve yet. Point it at ${ips:-the Acquia load balancer}."
