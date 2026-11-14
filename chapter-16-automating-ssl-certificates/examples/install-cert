@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
-# Installs the certificate the renewal workflow uploaded,
-# and reloads nginx to pick it up. Keeps the previous files,
-# and puts them back if anything after that fails.
+# Installs the certificate the renewal workflow sends on
+# standard input, and reloads nginx to pick it up. Keeps the
+# previous files, and puts them back if anything after that
+# fails.
 set -euo pipefail
 
-src=/home/deploy/certs
 dest=/etc/ssl/mysite
 files=(fullchain.pem privkey.pem)
 
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
+head -c 100000 | awk -v dir="$stage" '
+  /^-----BEGIN CERTIFICATE-----$/ {
+    out = dir "/fullchain.pem"
+  }
+  /^-----BEGIN [A-Z ]*PRIVATE KEY-----$/ {
+    out = dir "/privkey.pem"
+  }
+  out { print > out }
+  /^-----END / { out = "" }
+'
+
 for file in "${files[@]}"; do
-  if [ ! -f "$src/$file" ] || [ -L "$src/$file" ]; then
-    echo "$src/$file isn't a regular file." >&2
+  if [ ! -s "$stage/$file" ]; then
+    echo "No $file in what was sent." >&2
     exit 1
   fi
 done
@@ -35,10 +49,7 @@ restore() {
 
 trap restore ERR
 
-install -m 644 "$src/fullchain.pem" "$dest/fullchain.pem"
-install -m 600 "$src/privkey.pem" "$dest/privkey.pem"
+install -m 644 "$stage/fullchain.pem" "$dest/fullchain.pem"
+install -m 600 "$stage/privkey.pem" "$dest/privkey.pem"
 nginx -t
 systemctl reload nginx
-
-trap - ERR
-rm -f "$src/fullchain.pem" "$src/privkey.pem"
