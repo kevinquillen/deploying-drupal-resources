@@ -12,7 +12,12 @@ drush() {
 }
 
 echo "Running drush deploy on $site.$target_env."
-drush maint:set 1
+
+if ! drush maint:set 1; then
+  echo "Could not put $site.$target_env in maintenance mode."
+  echo "Nothing was deployed."
+  exit 1
+fi
 
 if ! drush deploy -y; then
   echo "drush deploy failed on $site.$target_env."
@@ -20,7 +25,11 @@ if ! drush deploy -y; then
   exit 1
 fi
 
-drush maint:set 0
+if ! drush maint:set 0; then
+  echo "drush deploy finished on $site.$target_env."
+  echo "The site is still in maintenance mode."
+  exit 1
+fi
 
 if [ -e "$HOME/newrelic_settings" ]; then
   . "$HOME/newrelic_settings"
