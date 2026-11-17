@@ -1,8 +1,8 @@
 <?php
 
-passthru('drush deploy -y', $status);
+passthru(__DIR__ . '/../../../vendor/bin/dr deploy', $status);
 
 if ($status !== 0) {
-  echo "drush deploy failed with exit code $status.\n";
+  echo "dr deploy failed with exit code $status.\n";
   exit(1);
 }

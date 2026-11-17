@@ -118,7 +118,7 @@ jobs:
           --ignore-platform-req='ext-*'
 
       - name: Install Drupal
-        run: ./vendor/bin/drush site:install minimal -y
+        run: php scripts/ci-install.php
 
       - name: Start the web server
         working-directory: web

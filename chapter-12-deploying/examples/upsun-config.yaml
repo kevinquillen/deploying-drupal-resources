@@ -3,4 +3,4 @@ applications:
     hooks:
       deploy: |
         set -e
-        drush -y deploy
+        dr deploy

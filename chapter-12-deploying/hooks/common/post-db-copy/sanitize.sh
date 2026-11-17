@@ -13,5 +13,4 @@ fi
 env_root="/var/www/html/$site.$target_env"
 
 echo "Sanitizing $db_name, copied from $source_env."
-"$env_root/vendor/bin/drush" \
-  --root="$env_root/docroot" sql:sanitize -y
+"$env_root/vendor/bin/dr" sql:sanitize -n

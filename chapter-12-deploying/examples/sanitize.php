@@ -5,4 +5,4 @@ if (getenv('PANTHEON_ENVIRONMENT') === 'live') {
   exit(0);
 }
 
-passthru('drush sql:sanitize -y');
+passthru(__DIR__ . '/../../../vendor/bin/dr sql:sanitize -n');

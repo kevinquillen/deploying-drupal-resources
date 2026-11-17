@@ -25,8 +25,8 @@
 
       - name: Sanitize, then apply this branch's changes
         run: |
-          ./vendor/bin/drush sql:sanitize -y
-          ./vendor/bin/drush deploy -y
+          ./vendor/bin/dr sql:sanitize -n
+          ./vendor/bin/dr deploy
 
 # Add to the workflow env:
   DTT_BASE_URL: http://localhost:8000
