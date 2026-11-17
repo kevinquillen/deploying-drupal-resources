@@ -11,10 +11,10 @@ workflows:
   sync_code:
     after:
       - type: webphp
-        description: Run drush deploy
+        description: Run dr deploy
         script: private/scripts/drush_deploy.php
   deploy:
     after:
       - type: webphp
-        description: Run drush deploy
+        description: Run dr deploy
         script: private/scripts/drush_deploy.php

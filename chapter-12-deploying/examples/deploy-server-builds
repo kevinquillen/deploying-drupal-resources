@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Checks out a branch or tag from this bare repository into
-# the site's directory, builds it, and runs drush deploy.
+# the site's directory, builds it, and runs dr deploy.
 
 set -euo pipefail
 
@@ -10,8 +10,8 @@ site=/var/www/site
 theme="$site/web/themes/custom/my_theme"
 ref="${1:?Usage: deploy <branch or tag>}"
 
-drush() {
-  "$site/vendor/bin/drush" --root="$site/web" "$@"
+dr() {
+  "$site/vendor/bin/dr" "$@"
 }
 
 # One deployment at a time. A second one waits here.
@@ -19,7 +19,7 @@ exec 9>"$repo/deploy.lock"
 flock 9
 
 echo "Deploying $ref to $site."
-drush maint:set 1
+dr maint:enable
 
 git --git-dir="$repo" --work-tree="$site" \
   checkout --force --quiet "$ref"
@@ -33,11 +33,11 @@ npm ci
 npm run build
 rm -rf node_modules
 
-if ! drush deploy -y; then
-  echo "drush deploy failed for $ref." >&2
+if ! dr deploy; then
+  echo "dr deploy failed for $ref." >&2
   echo "The site stays in maintenance mode." >&2
   exit 1
 fi
 
-drush maint:set 0
+dr maint:disable
 echo "Deployed $ref."

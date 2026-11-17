@@ -7,26 +7,26 @@ deployed_tag="$4"
 
 env_root="/var/www/html/$site.$target_env"
 
-drush() {
-  "$env_root/vendor/bin/drush" --root="$env_root/docroot" "$@"
+dr() {
+  "$env_root/vendor/bin/dr" "$@"
 }
 
-echo "Running drush deploy on $site.$target_env."
+echo "Running dr deploy on $site.$target_env."
 
-if ! drush maint:set 1; then
+if ! dr maint:enable; then
   echo "Could not put $site.$target_env in maintenance mode."
   echo "Nothing was deployed."
   exit 1
 fi
 
-if ! drush deploy -y; then
-  echo "drush deploy failed on $site.$target_env."
+if ! dr deploy; then
+  echo "dr deploy failed on $site.$target_env."
   echo "The site stays in maintenance mode."
   exit 1
 fi
 
-if ! drush maint:set 0; then
-  echo "drush deploy finished on $site.$target_env."
+if ! dr maint:disable; then
+  echo "dr deploy finished on $site.$target_env."
   echo "The site is still in maintenance mode."
   exit 1
 fi
