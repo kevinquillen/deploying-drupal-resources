@@ -362,10 +362,23 @@ jobs:
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Activate the new certificate
+        id: activate
         if: steps.upload.outcome == 'success'
         env:
           NEW_ID: ${{ steps.upload.outputs.id }}
         run: |
+          old=$(
+            acli -n api:environments:certificate-list \
+              "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS" \
+              | jq -r --argjson domains "$DOMAINS_JSON" '
+                .[] | select(.flags.active
+                  and (.flags.legacy | not)
+                  and any(.domains[]?;
+                    ascii_downcase | IN($domains[])))
+                | .id' | xargs
+          )
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+
           acli -n api:environments:certificate-activate \
             "$ACQUIA_ENVIRONMENT_ID" "$NEW_ID" --task-wait
 
@@ -384,29 +397,28 @@ jobs:
         id: deactivate
         if: steps.upload.outcome == 'success'
         env:
-          NEW_ID: ${{ steps.upload.outputs.id }}
+          OLD: ${{ steps.activate.outputs.old }}
         run: |
           list() {
             acli -n api:environments:certificate-list \
               "$ACQUIA_ENVIRONMENT_ID" | jq "$ITEMS"
           }
 
-          old=$(list | jq -r --argjson new "$NEW_ID" \
-            --argjson domains "$DOMAINS_JSON" '
-            .[] | select(.flags.active
-              and (.flags.legacy | not) and .id != $new
-              and any(.domains[]?;
-                ascii_downcase | IN($domains[])))
+          active=$(list | jq -r --arg old "$OLD" '
+            ($old | [splits(" +") | select(length > 0)
+              | tonumber]) as $ids
+            | .[] | select(.flags.active
+              and (.id | IN($ids[])))
             | .id')
 
-          for id in $old; do
+          for id in $active; do
             echo "Deactivating certificate $id."
             acli -n api:environments:certificate-deactivate \
               "$ACQUIA_ENVIRONMENT_ID" "$id" --task-wait
           done
 
           certs=$(list)
-          for id in $old; do
+          for id in $OLD; do
             if jq -e --argjson id "$id" \
               'any(.[]; .id == $id and .flags.active)' \
               <<<"$certs" > /dev/null; then
@@ -415,8 +427,7 @@ jobs:
             fi
           done
 
-          old_ids=$(tr '\n' ' ' <<<"$old")
-          echo "ids=$old_ids" >> "$GITHUB_OUTPUT"
+          echo "ids=$OLD" >> "$GITHUB_OUTPUT"
 
       - name: Clear caches
         if: steps.upload.outcome == 'success'
